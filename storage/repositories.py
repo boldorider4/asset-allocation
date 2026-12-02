@@ -708,8 +708,6 @@ class AssetRepository:
         """Replace an asset class wholesale (validated list-of-dicts)."""
         if asset_class == _REAL_ESTATE_BUCKET and self._real_estate_repo is not None:
             self._real_estate_repo.replace_for_user(self._user, positions)
-            # Legacy copies in ``user_positions`` must not survive.
-            self._position_repo.delete_bucket(self._user, asset_class)
             return
         self._position_repo.batch_upsert_positions(self._user, asset_class, positions)
 
@@ -717,7 +715,6 @@ class AssetRepository:
         """Drop one asset class of this user (no-op when absent)."""
         if asset_class == _REAL_ESTATE_BUCKET and self._real_estate_repo is not None:
             self._real_estate_repo.delete_for_user(self._user)
-            self._position_repo.delete_bucket(self._user, asset_class)
             return
         self._position_repo.delete_bucket(self._user, asset_class)
 
@@ -732,21 +729,17 @@ class AssetRepository:
     def snapshot(self) -> dict[str, Any]:
         """This user's positions as plain ``{asset class: [positions]}``.
 
-        Real Estate Equity lives in its own table. Its rows are merged
-        in under ``real_estate_portfolio``; rows still sitting in
-        ``user_positions`` from before the split are used as a fallback
-        so an un-migrated database keeps working (the next restore moves
-        them into the dedicated table).
+        Real Estate Equity lives in its own table and is merged in under
+        ``real_estate_portfolio``.
         """
         positions = self._position_repo.get_for_user(self._user)
         if self._real_estate_repo is None:
             return positions
-        legacy = positions.pop(_REAL_ESTATE_BUCKET, None)
         rows = self._real_estate_repo.get_for_user(self._user)
         if rows:
             positions[_REAL_ESTATE_BUCKET] = rows
-        elif legacy:
-            positions[_REAL_ESTATE_BUCKET] = legacy
+        else:
+            positions.pop(_REAL_ESTATE_BUCKET, None)
         return positions
 
     def restore(
@@ -778,10 +771,7 @@ class AssetRepository:
                 self._real_estate_repo.replace_for_user(
                     self._user, real_estate_rows
                 )
-            # Old copies in ``user_positions`` are migrated on this write.
-            self._position_repo.delete_bucket(self._user, _REAL_ESTATE_BUCKET)
         existing = set(self._position_repo.get_for_user(self._user))
-        existing.discard(_REAL_ESTATE_BUCKET)
         for bucket in existing - set(good):
             self._position_repo.delete_bucket(self._user, bucket)
         for bucket, positions in good.items():

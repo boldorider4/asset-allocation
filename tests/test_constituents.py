@@ -286,35 +286,6 @@ class TestLoadConstituents(unittest.TestCase):
         self.assertIsNone(row["isin"])
         self.assertIsNone(row["price"])
 
-    def test_legacy_real_estate_rows_are_normalized(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            db_file = db_path(tmp)
-            write_positions(db_file, {})
-            with sqlite3.connect(db_file) as conn:
-                conn.execute(
-                    "INSERT INTO user_positions "
-                    "(username, bucket, position_idx, name, short_name, "
-                    "isin, value, shares, broker, dmem, dmem_other, usavn) "
-                    "VALUES ('default', 'real_estate_portfolio', 0, "
-                    "'Old Home', 'OH', 'IE000BI8OT95', 350000, 12, "
-                    "'scalable', NULL, 0.5, NULL)"
-                )
-                conn.commit()
-            write_cache(db_file, {})
-            sections = load_constituents(db_file)
-        row = dict((label, rows) for _, label, rows in sections)[
-            "Real Estate Equity"
-        ][0]
-        self.assertEqual(row["broker"], "realestate")
-        self.assertIsNone(row["isin"])
-        self.assertIsNone(row["shares"])
-        self.assertIsNone(row["price"])
-        self.assertEqual(row["value"], 350000.0)
-        self.assertIsNone(row["debt"])
-        self.assertEqual(row["equity"], 350000.0)
-        self.assertTrue(row["no_quote"])
-        self.assertTrue(row["is_real_estate"])
-
     def test_missing_cache_rows_mean_no_prices(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_file = db_path(tmp)

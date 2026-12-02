@@ -55,7 +55,7 @@ class TestRealEstateEquityPosition(unittest.TestCase):
         self.assertEqual(position.countries(), [])
         self.assertEqual(position.sectors(), [])
 
-    def test_portfolio_total_uses_equity_and_skips_sector_wedges(self) -> None:
+    def test_portfolio_total_uses_equity(self) -> None:
         portfolio = Portfolio(
             "Portfolio",
             [
@@ -72,7 +72,9 @@ class TestRealEstateEquityPosition(unittest.TestCase):
             ctx=self.ctx,
         )
         self.assertEqual(portfolio.total_value, 150000.0)
-        self.assertEqual(portfolio.sectors, {})
+        # Like any rowless position, real estate folds into a constituent
+        # wedge (its short_name) instead of vanishing from the sector math.
+        self.assertEqual(portfolio.sectors, {"H": 1.0})
 
 
 if __name__ == "__main__":
