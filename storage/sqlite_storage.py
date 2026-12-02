@@ -46,6 +46,7 @@ from storage.records import (
     AssetBucket,
     CacheEntry,
     PositionRecord,
+    RealEstateRecord,
     SessionRecord,
     UserPortfolioRecord,
     UserRecord,
@@ -247,6 +248,11 @@ class SqliteStorage(Storage[T]):
                 rows = conn.execute(
                     f"SELECT {self._position_columns()} FROM {self._quoted_table()}"
                 ).fetchall()
+            elif self._table == "user_real_estate":
+                rows = conn.execute(
+                    f"SELECT {self._real_estate_columns()} "
+                    f"FROM {self._quoted_table()}"
+                ).fetchall()
             elif self._table == "isin_registry":
                 rows = conn.execute(
                     f"SELECT {self._isin_columns()} FROM {self._quoted_table()}"
@@ -267,6 +273,11 @@ class SqliteStorage(Storage[T]):
                     row["username"], row["bucket"], row["position_idx"]
                 )
                 out[key] = self._position_row_to_dict(row)
+            elif self._table == "user_real_estate":
+                key = RealEstateRecord.encode_key(
+                    row["username"], row["position_idx"]
+                )
+                out[key] = self._real_estate_row_to_dict(row)
             elif self._table == "isin_registry":
                 out[str(row["isin"])] = self._isin_row_to_dict(row)
             elif self._table in SINGLE_KEY_COLUMNS:
@@ -398,6 +409,24 @@ class SqliteStorage(Storage[T]):
             "dmem": row["dmem"],
             "usavn": row["usavn"],
             "dmem_other": row["dmem_other"],
+        }
+
+    @staticmethod
+    def _real_estate_columns() -> str:
+        return (
+            "username, position_idx, name, short_name, equity, value, debt"
+        )
+
+    @staticmethod
+    def _real_estate_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "username": row["username"],
+            "position_idx": row["position_idx"],
+            "name": row["name"],
+            "short_name": row["short_name"],
+            "equity": row["equity"],
+            "value": row["value"],
+            "debt": row["debt"],
         }
 
     def _normalized_columns(self) -> str:
@@ -574,6 +603,18 @@ class SqliteStorage(Storage[T]):
                 "CREATE INDEX IF NOT EXISTS idx_user_positions_isin "
                 "ON user_positions(isin)"
             )
+        elif table == "user_real_estate":
+            conn.execute(
+                f"CREATE TABLE IF NOT EXISTS {self._quoted_table()} "
+                "(username TEXT NOT NULL, "
+                "position_idx INTEGER NOT NULL, "
+                "name TEXT NOT NULL, "
+                "short_name TEXT, "
+                "equity REAL, "
+                "value REAL, "
+                "debt REAL, "
+                "PRIMARY KEY (username, position_idx))"
+            )
         elif table == "user_portfolios":
             conn.execute(
                 f"CREATE TABLE IF NOT EXISTS {self._quoted_table()} "
@@ -660,6 +701,19 @@ class SqliteStorage(Storage[T]):
                 return self._factory.from_dict(  # type: ignore[return-value]
                     str(key), self._position_row_to_dict(row)
                 )
+            if self._table == "user_real_estate":
+                username, index = RealEstateRecord.decode_key(key)
+                row = conn.execute(
+                    f"SELECT {self._real_estate_columns()} "
+                    f"FROM {self._quoted_table()} "
+                    "WHERE username = ? AND position_idx = ?",
+                    (username, index),
+                ).fetchone()
+                if row is None:
+                    return None
+                return self._factory.from_dict(  # type: ignore[return-value]
+                    str(key), self._real_estate_row_to_dict(row)
+                )
             if self._table == "isin_registry":
                 row = conn.execute(
                     f"SELECT {self._isin_columns()} FROM {self._quoted_table()} "
@@ -708,7 +762,7 @@ class SqliteStorage(Storage[T]):
             existing = self.get(key)
             if existing is not None:
                 return existing
-            if self._table == "user_positions":
+            if self._table in ("user_positions", "user_real_estate"):
                 # A position row is meaningless without its fields.
                 raise KeyError(f"position row {key!r} does not exist")
             if self._table == "isin_registry":
@@ -773,6 +827,27 @@ class SqliteStorage(Storage[T]):
                         d.get("dmem_other"),
                     ),
                 )
+            elif self._table == "user_real_estate":
+                d = obj.to_dict()
+                self._require_conn().execute(
+                    f"INSERT INTO {self._quoted_table()} "
+                    "(username, position_idx, name, short_name, equity, "
+                    "value, debt) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(username, position_idx) DO UPDATE SET "
+                    "name = excluded.name, short_name = excluded.short_name, "
+                    "equity = excluded.equity, value = excluded.value, "
+                    "debt = excluded.debt",
+                    (
+                        d.get("username"),
+                        d.get("position_idx"),
+                        d.get("name", ""),
+                        d.get("short_name"),
+                        d.get("equity"),
+                        d.get("value"),
+                        d.get("debt"),
+                    ),
+                )
             # Handle isin_registry table which uses 'isin' column instead of 'key'
             elif self._table == "isin_registry":
                 d = obj.to_dict()
@@ -806,7 +881,7 @@ class SqliteStorage(Storage[T]):
     def add(self, obj: T) -> None:
         """Plain ``INSERT``; a duplicate surfaces as ``KeyError``."""
         with self._lock:
-            if self._table == "user_positions":
+            if self._table in ("user_positions", "user_real_estate"):
                 if obj.key in self:
                     raise KeyError(f"row {obj.key!r} already exists")
                 self.put(obj)
@@ -850,6 +925,14 @@ class SqliteStorage(Storage[T]):
                     (username, bucket, index),
                 )
                 return
+            if self._table == "user_real_estate":
+                username, index = RealEstateRecord.decode_key(key)
+                conn.execute(
+                    f"DELETE FROM {self._quoted_table()} "
+                    "WHERE username = ? AND position_idx = ?",
+                    (username, index),
+                )
+                return
             if self._table == "isin_registry":
                 conn.execute(
                     f"DELETE FROM {self._quoted_table()} WHERE isin = ?", (str(key),)
@@ -876,6 +959,14 @@ class SqliteStorage(Storage[T]):
                     f"SELECT 1 FROM {self._quoted_table()} "
                     "WHERE username = ? AND bucket = ? AND position_idx = ?",
                     (username, bucket, index),
+                ).fetchone()
+                return row is not None
+            if self._table == "user_real_estate":
+                username, index = RealEstateRecord.decode_key(str(key))
+                row = conn.execute(
+                    f"SELECT 1 FROM {self._quoted_table()} "
+                    "WHERE username = ? AND position_idx = ?",
+                    (username, index),
                 ).fetchone()
                 return row is not None
             if self._table == "isin_registry":

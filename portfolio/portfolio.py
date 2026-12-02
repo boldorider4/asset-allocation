@@ -8,8 +8,10 @@ import numpy as np
 
 from position.factory import factory as _factory
 from position.position import Position
+from position.real_estate_equity_position import RealEstateEquityPosition
 from cli.common import (
     BROKER,
+    DEBT,
     DMEM,
     DMEM_OTHER,
     ISIN,
@@ -103,6 +105,7 @@ class Portfolio:
                 dmem=position.get(DMEM),
                 usavn=position.get(USAVN),
                 dmem_other=position.get(DMEM_OTHER),
+                debt=position.get(DEBT),
                 price=position.get(PRICE),
                 ctx=ctx,
             ))
@@ -141,6 +144,10 @@ class Portfolio:
         if self._value <= 0:
             return consolidated
         for position in self._positions:
+            # Real Estate Equity has no sector data and must not add a
+            # synthetic constituent wedge to any sector chart.
+            if isinstance(position, RealEstateEquityPosition):
+                continue
             rows = position.sectors()
             value = position.value
             if value is None:

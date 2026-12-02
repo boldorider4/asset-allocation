@@ -32,6 +32,7 @@ from storage.wiring import (
     cache_backend,
     isin_backend,
     positions_backend,
+    real_estate_backend,
     user_portfolios_backend,
 )
 
@@ -367,7 +368,12 @@ class RuntimeContext:
         Lazily built against ``config.server.db_file`` and scoped to
         ``config.user`` — other users' rows are never touched.
         """
-        from storage.repositories import AssetRepository, PositionRepository, UserPortfolioRepository
+        from storage.repositories import (
+            AssetRepository,
+            PositionRepository,
+            RealEstateRepository,
+            UserPortfolioRepository,
+        )
 
         if self._asset_repo is None:
             position_repo = PositionRepository(
@@ -376,10 +382,14 @@ class RuntimeContext:
             portfolio_repo = UserPortfolioRepository(
                 user_portfolios_backend(self.config.server.db_file),
             )
+            real_estate_repo = RealEstateRepository(
+                real_estate_backend(self.config.server.db_file),
+            )
             self._asset_repo = AssetRepository(
                 self.config.user,
                 position_repo=position_repo,
                 portfolio_repo=portfolio_repo,
+                real_estate_repo=real_estate_repo,
             )
         return self._asset_repo
 
@@ -419,6 +429,7 @@ class RuntimeContext:
         from storage.repositories import (
             AssetRepository,
             PositionRepository,
+            RealEstateRepository,
             UserPortfolioRepository,
         )
 
@@ -428,6 +439,9 @@ class RuntimeContext:
             position_repo=PositionRepository(positions_backend(path)),
             portfolio_repo=UserPortfolioRepository(
                 user_portfolios_backend(path)
+            ),
+            real_estate_repo=RealEstateRepository(
+                real_estate_backend(path)
             ),
         )
 

@@ -18,6 +18,7 @@ from cli.common import (
     USAVN,
     VALUE,
 )
+from position.real_estate_equity_position import RealEstateEquityPosition
 from position.amundi_position import AmundiPosition, amundi_product_url_exists
 from position.blackrock_position import (
     BlackRockPosition,
@@ -41,7 +42,7 @@ from position.vanguard_position import (
 )
 from position.xtrackers_position import XtrackersPosition, dws_product_url_exists
 from position.yfinance_position import YFinancePosition
-from cli.common import OSKAR, SCALABLE, TRADEREPUBLIC
+from cli.common import OSKAR, REALESTATE, SCALABLE, TRADEREPUBLIC
 from cli.logger import attach_color_stderr_handler_for_module
 
 if TYPE_CHECKING:
@@ -167,13 +168,25 @@ def factory(
     dmem: float | None = None,
     usavn: float | None = None,
     dmem_other: float | None = None,
+    debt: float | None = None,
     *,
     ctx: RuntimeContext,
     price: float | None = None,
     write_cache: bool = True,
-) -> JustETFPosition | YFinancePosition:
+) -> JustETFPosition | YFinancePosition | RealEstateEquityPosition:
     if ctx.cancel_event is not None and ctx.cancel_event.is_set():
         raise UpdateCancelled(f"cancelled before building position {isin}")
+    # Manual Real Estate Equity rows are recognized by their broker alone:
+    # no ISIN, quote, cache, registry or split lookup applies to them.
+    if broker == REALESTATE:
+        logger.info("Factory: using RealEstateEquityPosition for %r", name)
+        return RealEstateEquityPosition(
+            name=name,
+            short_name=short_name,
+            home_value=0.0 if value is None else float(value),
+            debt=0.0 if debt is None else float(debt),
+            ctx=ctx,
+        )
     # Validated read path: the plain-dict cache is synced into the store
     # by ``ensure_cache_loaded``; ``parsed()`` coerces like the former
     # ``parse_cache_entry`` over the raw dict.

@@ -443,17 +443,23 @@ body.incognito .euro {
 
 body.incognito input[data-field="value"],
 body.incognito input[data-field="shares"],
+body.incognito input[data-field="debt"],
 body.incognito input.draft-value,
 body.incognito input.draft-shares,
+body.incognito input.draft-debt,
 body.incognito span.cell-box.locked[data-field="value"],
-body.incognito span.cell-box.locked[data-field="shares"] {
+body.incognito span.cell-box.locked[data-field="shares"],
+body.incognito span.cell-box.locked[data-field="equity"],
+body.incognito .draft-equity-cell .cell-box.locked {
   filter: blur(6px);
 }
 
 body.incognito input[data-field="value"],
 body.incognito input[data-field="shares"],
+body.incognito input[data-field="debt"],
 body.incognito input.draft-value,
-body.incognito input.draft-shares {
+body.incognito input.draft-shares,
+body.incognito input.draft-debt {
   caret-color: transparent;
 }
 

@@ -27,6 +27,7 @@ from storage.records import (
     CacheEntry,
     IsinRecord,
     PositionRecord,
+    RealEstateRecord,
     SessionRecord,
     UserPortfolioRecord,
     UserRecord,
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
 __all__ = [
     "SQLITE_TABLE_USER_PORTFOLIOS",
     "SQLITE_TABLE_POSITIONS",
+    "SQLITE_TABLE_REAL_ESTATE",
     "SQLITE_TABLE_CACHE",
     "SQLITE_TABLE_ISIN",
     "SQLITE_TABLE_USERS",
@@ -46,6 +48,7 @@ __all__ = [
     "cache_backend",
     "isin_backend",
     "positions_backend",
+    "real_estate_backend",
     "sessions_backend",
     "user_portfolios_backend",
     "users_backend",
@@ -54,6 +57,7 @@ __all__ = [
 #: Tables of the SQLite database (one per store).
 SQLITE_TABLE_USER_PORTFOLIOS = "user_portfolios"
 SQLITE_TABLE_POSITIONS = "user_positions"
+SQLITE_TABLE_REAL_ESTATE = "user_real_estate"
 SQLITE_TABLE_CACHE = "cache"
 SQLITE_TABLE_ISIN = "isin_registry"
 SQLITE_TABLE_USERS = "users"
@@ -91,6 +95,15 @@ def positions_backend(
 ) -> "Storage[PositionRecord]":
     """Backend for the normalized positions table."""
     return _sqlite_backend(db_file, SQLITE_TABLE_POSITIONS, PositionRecord)
+
+
+def real_estate_backend(
+    db_file: str | Path,
+) -> "Storage[RealEstateRecord]":
+    """Backend for the manual Real Estate Equity table."""
+    return _sqlite_backend(
+        db_file, SQLITE_TABLE_REAL_ESTATE, RealEstateRecord
+    )
 
 
 def cache_backend(

@@ -46,6 +46,7 @@ __all__ = [
     "UserRecord",
     "SessionRecord",
     "PositionRecord",
+    "RealEstateRecord",
     "UserPortfolioRecord",
 ]
 
@@ -842,6 +843,194 @@ class PositionRecord(StorageObject):
         if unknown:
             raise KeyError(f"row {key!r} has unknown keys: {sorted(unknown)}")
         return cls(str(key), data)
+
+
+class RealEstateRecord(StorageObject):
+    """One Real Estate Equity row keyed by ``(username, position_idx)``.
+
+    Real Estate Equity positions carry different figures than a market
+    position: the gross home ``value``, the mortgage ``debt`` and the
+    derived ``equity`` (``value - debt``). They live in their own table
+    (``user_real_estate``); the bucket is always
+    ``real_estate_portfolio`` and the broker always ``realestate``, so
+    neither is stored.
+    """
+
+    USERNAME = "username"
+    POSITION_IDX = "position_idx"
+    NAME = "name"
+    SHORT_NAME = "short_name"
+    EQUITY = "equity"
+    VALUE = "value"
+    DEBT = "debt"
+    KEY_SEP = "\x1f"
+    ALLOWED_KEYS: frozenset[str] = frozenset({
+        USERNAME, POSITION_IDX, NAME, SHORT_NAME, EQUITY, VALUE, DEBT,
+    })
+
+    @classmethod
+    def encode_key(cls, username: str, position_idx: int) -> str:
+        """Encode the composite primary key as one string."""
+        return f"{username}{cls.KEY_SEP}{int(position_idx)}"
+
+    @classmethod
+    def decode_key(cls, key: str) -> tuple[str, int]:
+        """Split a key produced by :meth:`encode_key`."""
+        parts = str(key).split(cls.KEY_SEP)
+        if len(parts) != 2:
+            raise ValueError(
+                f"real estate key must be username/index, got {key!r}"
+            )
+        try:
+            index = int(parts[1])
+        except ValueError as exc:
+            raise ValueError(
+                f"real estate key has a non-numeric index: {key!r}"
+            ) from exc
+        return parts[0], index
+
+    def __init__(
+        self,
+        key: str | None = None,
+        data: dict[str, Any] | None = None,
+        *,
+        username: str | None = None,
+        position_idx: int | None = None,
+        position_index: int | None = None,
+        name: str | None = None,
+        short_name: str | None = None,
+        equity: float | None = None,
+        value: float | None = None,
+        debt: float | None = None,
+    ) -> None:
+        payload: dict[str, Any] = dict(data) if data else {}
+        if self.POSITION_IDX not in payload and "position_index" in payload:
+            payload[self.POSITION_IDX] = payload.pop("position_index")
+        if position_index is not None and position_idx is None:
+            position_idx = position_index
+        for field, field_value in (
+            (self.USERNAME, username),
+            (self.POSITION_IDX, position_idx),
+            (self.NAME, name),
+            (self.SHORT_NAME, short_name),
+            (self.EQUITY, equity),
+            (self.VALUE, value),
+            (self.DEBT, debt),
+        ):
+            if field_value is not None:
+                payload[field] = field_value
+        if key is None or str(key) in ("", "0"):
+            key = self.encode_key(
+                str(payload.get(self.USERNAME, "")),
+                int(payload.get(self.POSITION_IDX, 0)),
+            )
+        self._key = str(key)
+        self._data = payload
+        self.validate()
+
+    def validate(self) -> None:
+        unknown = set(self._data) - set(self.ALLOWED_KEYS)
+        if unknown:
+            raise KeyError(f"row {self._key!r} has unknown keys: {sorted(unknown)}")
+        username = self._data.get(self.USERNAME)
+        if not isinstance(username, str) or not username.strip():
+            raise ValueError(
+                f"row {self._key!r} field 'username' must be a non-empty string"
+            )
+        position_idx = self._data.get(self.POSITION_IDX)
+        if isinstance(position_idx, bool) or not isinstance(position_idx, int):
+            raise TypeError(
+                f"row {self._key!r} field 'position_idx' must be an integer"
+            )
+        if position_idx < 0:
+            raise ValueError(
+                f"row {self._key!r} field 'position_idx' must be >= 0"
+            )
+        name = self._data.get(self.NAME)
+        if name is not None and not isinstance(name, str):
+            raise TypeError(f"row {self._key!r} field 'name' must be a string")
+        short_name = self._data.get(self.SHORT_NAME)
+        if short_name is not None and not isinstance(short_name, str):
+            raise TypeError(
+                f"row {self._key!r} field 'short_name' must be a string"
+            )
+        for field in (self.EQUITY, self.VALUE, self.DEBT):
+            field_value = self._data.get(field)
+            if field_value is not None:
+                try:
+                    float(field_value)
+                except (TypeError, ValueError):
+                    raise TypeError(
+                        f"row {self._key!r} field {field!r} must be a number"
+                    )
+
+    @property
+    def key(self) -> str:
+        """The composite key, derived from the fields (never stale)."""
+        return self.encode_key(self.username, self.position_idx)
+
+    @property
+    def username(self) -> str:
+        value = self._data.get(self.USERNAME)
+        return "" if value is None else str(value)
+
+    @property
+    def position_idx(self) -> int:
+        value = self._data.get(self.POSITION_IDX)
+        return 0 if value is None else int(value)
+
+    @property
+    def position_index(self) -> int:
+        """Alias for :attr:`position_idx` (app-facing name)."""
+        return self.position_idx
+
+    @property
+    def name(self) -> str:
+        value = self._data.get(self.NAME)
+        return "" if value is None else str(value)
+
+    @property
+    def short_name(self) -> str:
+        value = self._data.get(self.SHORT_NAME)
+        return "" if value is None else str(value)
+
+    @property
+    def equity(self) -> float | None:
+        value = self._data.get(self.EQUITY)
+        return None if value is None else float(value)
+
+    @property
+    def value(self) -> float | None:
+        value = self._data.get(self.VALUE)
+        return None if value is None else float(value)
+
+    @property
+    def debt(self) -> float | None:
+        value = self._data.get(self.DEBT)
+        return None if value is None else float(value)
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self._data)
+
+    def merge(self, partial: dict[str, Any]) -> None:
+        if not isinstance(partial, dict):
+            raise TypeError(f"partial update for {self._key!r} must be a dict")
+        unknown = set(partial) - set(self.ALLOWED_KEYS)
+        if unknown:
+            raise KeyError(f"row {self._key!r} has unknown keys: {sorted(unknown)}")
+        self._data.update(partial)
+        self.validate()
+
+    @classmethod
+    def from_dict(cls, key: str, raw: Any) -> RealEstateRecord:
+        if not isinstance(raw, dict):
+            raise TypeError(
+                f"row {key!r} must be a JSON object, got {type(raw).__name__}"
+            )
+        unknown = set(raw) - set(cls.ALLOWED_KEYS)
+        if unknown:
+            raise KeyError(f"row {key!r} has unknown keys: {sorted(unknown)}")
+        return cls(str(key), raw)
 
 
 class UserPortfolioRecord(DictRow):

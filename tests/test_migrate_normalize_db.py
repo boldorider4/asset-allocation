@@ -86,6 +86,7 @@ class TestMigrateNormalizeDb(unittest.TestCase):
             tables = _tables(db_file)
             self.assertIn("user_portfolios", tables)
             self.assertIn("user_positions", tables)
+            self.assertIn("user_real_estate", tables)
             self.assertNotIn("user_assets", tables)
             self.assertNotIn("positions", tables)
 
@@ -107,6 +108,23 @@ class TestMigrateNormalizeDb(unittest.TestCase):
                         )
                     },
                     {"username", "portfolio_name"},
+                )
+                self.assertEqual(
+                    {
+                        str(row[1])
+                        for row in conn.execute(
+                            "PRAGMA table_info(user_real_estate)"
+                        )
+                    },
+                    {
+                        "username",
+                        "position_idx",
+                        "name",
+                        "short_name",
+                        "equity",
+                        "value",
+                        "debt",
+                    },
                 )
                 self.assertEqual(
                     {
@@ -261,6 +279,7 @@ class TestMigrateNormalizeDb(unittest.TestCase):
                 for table in (
                     "user_portfolios",
                     "user_positions",
+                    "user_real_estate",
                     "cache",
                     "isin_registry",
                     "users",
@@ -354,6 +373,129 @@ class TestMigrateNormalizeDb(unittest.TestCase):
                 ),
             )
 
+
+    def test_real_estate_json_rows_go_to_the_dedicated_table(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "assets.json",
+                {
+                    "alice": {
+                        "portfolio_name": "Alice Fund",
+                        "positions": {
+                            "real_estate_portfolio": [
+                                {
+                                    "name": "Home",
+                                    "value": 350000.0,
+                                    "debt": 200000.0,
+                                    "broker": "realestate",
+                                },
+                                {"name": "Flat", "value": 100000.0},
+                            ],
+                            "cash_portfolio": [
+                                {"name": "Cash", "value": 5.0}
+                            ],
+                        },
+                    }
+                },
+            )
+            db_file = root / "asalloc.db"
+            migrate(db_file, root)
+
+            with sqlite3.connect(db_file) as conn:
+                real_estate = conn.execute(
+                    "SELECT username, position_idx, name, equity, value, debt "
+                    "FROM user_real_estate ORDER BY position_idx"
+                ).fetchall()
+                positions = conn.execute(
+                    "SELECT bucket, name FROM user_positions"
+                ).fetchall()
+            self.assertEqual(
+                real_estate,
+                [
+                    ("alice", 0, "Home", 150000.0, 350000.0, 200000.0),
+                    ("alice", 1, "Flat", 100000.0, 100000.0, 0.0),
+                ],
+            )
+            self.assertEqual(positions, [("cash_portfolio", "Cash")])
+
+    def test_existing_user_positions_real_estate_rows_are_moved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_file = root / "asalloc.db"
+            with sqlite3.connect(db_file) as conn:
+                conn.execute(
+                    "CREATE TABLE user_positions ("
+                    "username TEXT NOT NULL, bucket TEXT NOT NULL, "
+                    "position_idx INTEGER NOT NULL, name TEXT NOT NULL, "
+                    "short_name TEXT, isin TEXT, value REAL, shares REAL, "
+                    "broker TEXT, dmem REAL, usavn REAL, dmem_other REAL, "
+                    "PRIMARY KEY (username, bucket, position_idx))"
+                )
+                conn.execute(
+                    "INSERT INTO user_positions "
+                    "(username, bucket, position_idx, name, short_name, "
+                    "value, broker) VALUES "
+                    "('alice', 'real_estate_portfolio', 0, 'Home', 'H', "
+                    "350000, 'realestate')"
+                )
+                conn.commit()
+
+            migrate(db_file, root)
+
+            with sqlite3.connect(db_file) as conn:
+                real_estate = conn.execute(
+                    "SELECT username, position_idx, name, short_name, "
+                    "equity, value, debt FROM user_real_estate"
+                ).fetchall()
+                remaining = conn.execute(
+                    "SELECT COUNT(*) FROM user_positions "
+                    "WHERE bucket = 'real_estate_portfolio'"
+                ).fetchone()[0]
+            self.assertEqual(
+                real_estate,
+                [("alice", 0, "Home", "H", 350000.0, 350000.0, 0.0)],
+            )
+            self.assertEqual(remaining, 0)
+
+    def test_legacy_positions_real_estate_rows_are_routed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_file = root / "legacy-real-estate.db"
+            with sqlite3.connect(db_file) as conn:
+                conn.execute(
+                    "CREATE TABLE positions ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "username TEXT NOT NULL, bucket TEXT NOT NULL, "
+                    "position_index INTEGER NOT NULL, name TEXT NOT NULL, "
+                    "short_name TEXT, isin TEXT, value REAL, shares REAL, "
+                    "broker TEXT, dmem REAL, dmem_other REAL, usavn REAL)"
+                )
+                conn.execute(
+                    "INSERT INTO positions "
+                    "(username, bucket, position_index, name, short_name, "
+                    "value, broker) VALUES "
+                    "('alice', 'real_estate_portfolio', 0, 'Home', 'H', "
+                    "350000, 'realestate')"
+                )
+                conn.commit()
+
+            migrate(db_file, root)
+
+            with sqlite3.connect(db_file) as conn:
+                real_estate = conn.execute(
+                    "SELECT username, position_idx, name, short_name, "
+                    "equity, value, debt FROM user_real_estate"
+                ).fetchall()
+                remaining = conn.execute(
+                    "SELECT COUNT(*) FROM user_positions "
+                    "WHERE bucket = 'real_estate_portfolio'"
+                ).fetchone()[0]
+            self.assertEqual(
+                real_estate,
+                [("alice", 0, "Home", "H", 350000.0, 350000.0, 0.0)],
+            )
+            self.assertEqual(remaining, 0)
 
     def test_legacy_positions_without_isin_or_short_name(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

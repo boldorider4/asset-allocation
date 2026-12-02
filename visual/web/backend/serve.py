@@ -40,7 +40,7 @@ from .session import (
     read_session,
     session_id_from_cookie,
 )
-from cli.common import DEFAULT_USER_NAME
+from cli.common import DEFAULT_USER_NAME, REAL_ESTATE_PORTFOLIO
 from cli.context import DEFAULT_DB_PATH
 from storage.repositories import UnknownUser
 from utils import clear_chart_files
@@ -1162,7 +1162,8 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
             )
             registry = IsinRegistry(isin_backend(self._db_file))
             if (
-                (not isinstance(posted_name, str) or not posted_name.strip())
+                payload.get("bucket") != REAL_ESTATE_PORTFOLIO
+                and (not isinstance(posted_name, str) or not posted_name.strip())
                 and len(clean_isin) == 12
                 and clean_isin.isalnum()
             ):
@@ -1183,6 +1184,7 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
                 isin=posted_isin,
                 value=payload.get("value"),
                 shares=payload.get("shares"),
+                debt=payload.get("debt"),
                 broker=payload.get("broker"),
                 cache=cache,
                 registry=registry,

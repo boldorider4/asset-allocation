@@ -26,6 +26,7 @@ from storage.records import (
     CacheEntry,
     IsinRecord,
     PositionRecord,
+    RealEstateRecord,
     SessionRecord,
     UserPortfolioRecord,
     UserRecord,
@@ -39,8 +40,14 @@ __all__ = [
     "UsersRepository",
     "SessionsRepository",
     "PositionRepository",
+    "RealEstateRepository",
     "UserPortfolioRepository",
 ]
+
+#: The bucket and broker every Real Estate Equity row belongs to (the
+#: dedicated table stores neither, because they never vary).
+_REAL_ESTATE_BUCKET = "real_estate_portfolio"
+_REAL_ESTATE_BROKER = "realestate"
 
 logger = logging.getLogger(__name__)
 
@@ -391,6 +398,180 @@ class PositionRepository:
         self._positions.close()
 
 
+class RealEstateRepository:
+    """Real Estate Equity rows over the dedicated ``user_real_estate`` table.
+
+    Every row belongs to the ``real_estate_portfolio`` bucket and the
+    ``realestate`` broker; neither is stored. ``value`` is the gross home
+    value, ``debt`` the mortgage and ``equity`` their difference
+    (recomputed on every write so the stored figure cannot drift).
+    """
+
+    BUCKET = _REAL_ESTATE_BUCKET
+    BROKER = _REAL_ESTATE_BROKER
+
+    def __init__(self, backend: Storage[RealEstateRecord]) -> None:
+        self._backend = backend
+
+    @property
+    def backend(self) -> Storage[RealEstateRecord]:
+        return self._backend
+
+    def get_for_user(self, username: str) -> list[dict[str, Any]]:
+        """All Real Estate Equity rows for ``username``, ordered by index."""
+        self._backend.open()
+        rows = self._backend.snapshot()
+        out: list[dict[str, Any]] = []
+        for key, raw in rows.items():
+            try:
+                record = RealEstateRecord.from_dict(str(key), raw)
+            except (TypeError, ValueError, KeyError) as exc:
+                logger.warning(
+                    "skipping bad real estate row %r (%s)", key, exc
+                )
+                continue
+            if record.username == username:
+                out.append(self._record_to_dict(record))
+        out.sort(key=lambda row: row["position_index"])
+        return out
+
+    def get_position(
+        self, username: str, position_idx: int
+    ) -> dict[str, Any] | None:
+        """One row by its composite key, or None when it does not exist."""
+        self._backend.open()
+        key = RealEstateRecord.encode_key(username, position_idx)
+        record = self._backend.get(key)
+        if record is None:
+            return None
+        return self._record_to_dict(record)
+
+    def replace_for_user(
+        self, username: str, rows: list[dict[str, Any]]
+    ) -> None:
+        """Replace all of one user's rows with ``rows`` (validated)."""
+        self._backend.open()
+        self.delete_for_user(username)
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                raise TypeError(
+                    f"real estate row {index} must be a JSON object"
+                )
+            self._backend.put(self._validated_record(username, index, row))
+        self._backend.persist()
+
+    def upsert_position(
+        self,
+        username: str,
+        position_idx: int,
+        *,
+        name: str,
+        short_name: str | None = None,
+        value: float | None = None,
+        debt: float | None = None,
+    ) -> dict[str, Any]:
+        """Insert or update one Real Estate Equity row."""
+        self._backend.open()
+        record = self._validated_record(
+            username,
+            position_idx,
+            {
+                "name": name,
+                "short_name": short_name,
+                "value": value,
+                "debt": debt,
+            },
+        )
+        self._backend.put(record)
+        self._backend.persist()
+        return self._record_to_dict(record)
+
+    def delete_for_user(self, username: str) -> int:
+        """Delete every row of one user; returns the removed count."""
+        self._backend.open()
+        keys = [
+            row["position_index"] for row in self.get_for_user(username)
+        ]
+        for index in keys:
+            self._backend.remove(
+                RealEstateRecord.encode_key(username, index)
+            )
+        self._backend.persist()
+        return len(keys)
+
+    def delete_position(self, username: str, position_idx: int) -> bool:
+        """Delete one row; True when one was removed."""
+        self._backend.open()
+        key = RealEstateRecord.encode_key(username, position_idx)
+        if key not in self._backend:
+            return False
+        self._backend.remove(key)
+        self._backend.persist()
+        return True
+
+    def reorder(self, username: str, new_order: list[int]) -> None:
+        """Reorder one user's rows (an exact permutation of indices)."""
+        rows = self.get_for_user(username)
+        if sorted(new_order) != list(range(len(rows))):
+            raise ValueError(
+                f"new_order must be a permutation of 0..{len(rows) - 1}, "
+                f"got {new_order!r}"
+            )
+        ordered = [rows[index] for index in new_order]
+        self.replace_for_user(username, ordered)
+
+    # -- internal helpers --
+    def _validated_record(
+        self, username: str, position_idx: int, row: dict[str, Any]
+    ) -> RealEstateRecord:
+        value = row.get("value")
+        debt = row.get("debt")
+        value = None if value is None else float(value)
+        debt = 0.0 if debt is None else float(debt)
+        equity = None if value is None else value - debt
+        short_name = row.get("short_name")
+        if short_name is None:
+            short_name = row.get("group")
+        return RealEstateRecord(
+            username=username,
+            position_idx=position_idx,
+            name=str(row.get("name") or ""),
+            short_name=None if short_name is None else str(short_name),
+            equity=equity,
+            value=value,
+            debt=debt,
+        )
+
+    def _record_to_dict(self, record: RealEstateRecord) -> dict[str, Any]:
+        return {
+            "username": record.username,
+            "bucket": self.BUCKET,
+            "position_index": record.position_idx,
+            "name": record.name,
+            "short_name": record.short_name or None,
+            "ISIN": None,
+            "value": record.value,
+            "shares": None,
+            "broker": self.BROKER,
+            "debt": record.debt,
+            "equity": record.equity,
+            "dmem": None,
+            "dmem_other": 0.5,
+            "usavn": None,
+        }
+
+    # -- backend-neutral lifecycle (delegated, works on every backend) --
+    def open(self) -> RealEstateRepository:
+        self._backend.open()
+        return self
+
+    def persist(self) -> None:
+        self._backend.persist()
+
+    def close(self) -> None:
+        self._backend.close()
+
+
 class UserPortfolioRepository:
     """User portfolio metadata (name only)."""
 
@@ -448,10 +629,12 @@ class AssetRepository:
         user: str,
         position_repo: PositionRepository,
         portfolio_repo: UserPortfolioRepository,
+        real_estate_repo: RealEstateRepository | None = None,
     ) -> None:
         self._user = str(user)
         self._position_repo = position_repo
         self._portfolio_repo = portfolio_repo
+        self._real_estate_repo = real_estate_repo
 
     @property
     def user(self) -> str:
@@ -465,6 +648,10 @@ class AssetRepository:
     @property
     def portfolio_repo(self) -> UserPortfolioRepository:
         return self._portfolio_repo
+
+    @property
+    def real_estate_repo(self) -> RealEstateRepository | None:
+        return self._real_estate_repo
 
     def exists(self) -> bool:
         """True when the store holds a portfolio for this user."""
@@ -499,9 +686,17 @@ class AssetRepository:
 
     def get(self, asset_class: str) -> list[dict[str, Any]] | None:
         """One asset class's positions, or None when the user has none."""
+        if asset_class == _REAL_ESTATE_BUCKET and self._real_estate_repo is not None:
+            rows = self._real_estate_repo.get_for_user(self._user)
+            return rows or None
         return self._position_repo.get_for_user(self._user).get(asset_class)
 
     def __contains__(self, asset_class: object) -> bool:
+        if (
+            asset_class == _REAL_ESTATE_BUCKET
+            and self._real_estate_repo is not None
+        ):
+            return bool(self._real_estate_repo.get_for_user(self._user))
         return asset_class in self._position_repo.get_for_user(self._user)
 
     def get_positions(self, asset_class: str) -> list[dict[str, Any]] | None:
@@ -511,21 +706,48 @@ class AssetRepository:
         self, asset_class: str, positions: list[dict[str, Any]]
     ) -> None:
         """Replace an asset class wholesale (validated list-of-dicts)."""
+        if asset_class == _REAL_ESTATE_BUCKET and self._real_estate_repo is not None:
+            self._real_estate_repo.replace_for_user(self._user, positions)
+            # Legacy copies in ``user_positions`` must not survive.
+            self._position_repo.delete_bucket(self._user, asset_class)
+            return
         self._position_repo.batch_upsert_positions(self._user, asset_class, positions)
 
     def remove_positions(self, asset_class: str) -> None:
         """Drop one asset class of this user (no-op when absent)."""
+        if asset_class == _REAL_ESTATE_BUCKET and self._real_estate_repo is not None:
+            self._real_estate_repo.delete_for_user(self._user)
+            self._position_repo.delete_bucket(self._user, asset_class)
+            return
         self._position_repo.delete_bucket(self._user, asset_class)
 
     # -- backend-neutral lifecycle (delegated, works on every backend) --
     def open(self) -> AssetRepository:
         self._position_repo.open()
         self._portfolio_repo.open()
+        if self._real_estate_repo is not None:
+            self._real_estate_repo.open()
         return self
 
     def snapshot(self) -> dict[str, Any]:
-        """This user's positions as plain ``{asset class: [positions]}``."""
-        return self._position_repo.get_for_user(self._user)
+        """This user's positions as plain ``{asset class: [positions]}``.
+
+        Real Estate Equity lives in its own table. Its rows are merged
+        in under ``real_estate_portfolio``; rows still sitting in
+        ``user_positions`` from before the split are used as a fallback
+        so an un-migrated database keeps working (the next restore moves
+        them into the dedicated table).
+        """
+        positions = self._position_repo.get_for_user(self._user)
+        if self._real_estate_repo is None:
+            return positions
+        legacy = positions.pop(_REAL_ESTATE_BUCKET, None)
+        rows = self._real_estate_repo.get_for_user(self._user)
+        if rows:
+            positions[_REAL_ESTATE_BUCKET] = rows
+        elif legacy:
+            positions[_REAL_ESTATE_BUCKET] = legacy
+        return positions
 
     def restore(
         self, positions: dict[str, Any], *, portfolio_name: str | None = None
@@ -547,22 +769,38 @@ class AssetRepository:
                 logger.warning("skipping bad asset bucket %r (%s)", key, exc)
                 continue
             good[str(key)] = raw
+        real_estate_rows = None
+        if self._real_estate_repo is not None:
+            real_estate_rows = good.pop(_REAL_ESTATE_BUCKET, None)
+            if real_estate_rows is None:
+                self._real_estate_repo.delete_for_user(self._user)
+            else:
+                self._real_estate_repo.replace_for_user(
+                    self._user, real_estate_rows
+                )
+            # Old copies in ``user_positions`` are migrated on this write.
+            self._position_repo.delete_bucket(self._user, _REAL_ESTATE_BUCKET)
         existing = set(self._position_repo.get_for_user(self._user))
+        existing.discard(_REAL_ESTATE_BUCKET)
         for bucket in existing - set(good):
             self._position_repo.delete_bucket(self._user, bucket)
         for bucket, positions in good.items():
             self._position_repo.batch_upsert_positions(self._user, bucket, positions)
         if portfolio_name is not None:
             self.set_portfolio_name(portfolio_name)
-        return len(good)
+        return len(good) + (0 if real_estate_rows is None else 1)
 
     def persist(self) -> None:
         self._position_repo.persist()
         self._portfolio_repo.persist()
+        if self._real_estate_repo is not None:
+            self._real_estate_repo.persist()
 
     def close(self) -> None:
         self._position_repo.close()
         self._portfolio_repo.close()
+        if self._real_estate_repo is not None:
+            self._real_estate_repo.close()
 
 
 class UsersRepository:

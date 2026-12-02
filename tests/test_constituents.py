@@ -13,6 +13,7 @@ import http.client
 import http.server
 import json
 import os
+import sqlite3
 import tempfile
 import threading
 import time
@@ -256,6 +257,64 @@ class TestLoadConstituents(unittest.TestCase):
         self.assertTrue(cash[0]["editable_value"])
         self.assertTrue(cash[0]["no_quote"])
 
+    def test_real_estate_rows_expose_equity_value_and_debt(self) -> None:
+        assets = {
+            "real_estate_portfolio": [
+                {
+                    "name": "Home",
+                    "value": 350000,
+                    "debt": 200000,
+                    "broker": "realestate",
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = db_path(tmp)
+            write_positions(db_file, assets)
+            write_cache(db_file, {})
+            sections = load_constituents(db_file)
+        row = dict((label, rows) for _, label, rows in sections)[
+            "Real Estate Equity"
+        ][0]
+        self.assertEqual(row["value"], 350000.0)
+        self.assertEqual(row["debt"], 200000.0)
+        self.assertEqual(row["equity"], 150000.0)
+        self.assertTrue(row["is_real_estate"])
+        self.assertTrue(row["editable_value"])
+        self.assertTrue(row["editable_debt"])
+        self.assertFalse(row["editable_shares"])
+        self.assertIsNone(row["isin"])
+        self.assertIsNone(row["price"])
+
+    def test_legacy_real_estate_rows_are_normalized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = db_path(tmp)
+            write_positions(db_file, {})
+            with sqlite3.connect(db_file) as conn:
+                conn.execute(
+                    "INSERT INTO user_positions "
+                    "(username, bucket, position_idx, name, short_name, "
+                    "isin, value, shares, broker, dmem, dmem_other, usavn) "
+                    "VALUES ('default', 'real_estate_portfolio', 0, "
+                    "'Old Home', 'OH', 'IE000BI8OT95', 350000, 12, "
+                    "'scalable', NULL, 0.5, NULL)"
+                )
+                conn.commit()
+            write_cache(db_file, {})
+            sections = load_constituents(db_file)
+        row = dict((label, rows) for _, label, rows in sections)[
+            "Real Estate Equity"
+        ][0]
+        self.assertEqual(row["broker"], "realestate")
+        self.assertIsNone(row["isin"])
+        self.assertIsNone(row["shares"])
+        self.assertIsNone(row["price"])
+        self.assertEqual(row["value"], 350000.0)
+        self.assertIsNone(row["debt"])
+        self.assertEqual(row["equity"], 350000.0)
+        self.assertTrue(row["no_quote"])
+        self.assertTrue(row["is_real_estate"])
+
     def test_missing_cache_rows_mean_no_prices(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_file = db_path(tmp)
@@ -460,6 +519,38 @@ class TestRenderConstituentsPage(unittest.TestCase):
         # Evil names stay escaped in both name and label cells.
         self.assertIn("&lt;evil&gt; &amp; co", page)
         self.assertNotIn("<evil>", page)
+
+    def test_real_estate_section_uses_equity_value_debt_columns(self) -> None:
+        assets = {
+            "real_estate_portfolio": [
+                {
+                    "name": "Home",
+                    "short_name": "H",
+                    "value": 350000,
+                    "debt": 200000,
+                    "broker": "realestate",
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = db_path(tmp)
+            write_positions(db_file, assets)
+            write_cache(db_file, {})
+            page = render_constituents_page(load_constituents(db_file))
+        self.assertIn(
+            "<th>Equity</th><th>Value</th><th>Debt</th>", page
+        )
+        # Equity is read-only; home value and debt stay editable.
+        self.assertIn(
+            '<span class="cell-box locked" data-field="equity">150000.00</span>',
+            page,
+        )
+        self.assertIn('data-field="value"', page)
+        self.assertIn('data-field="debt"', page)
+        self.assertNotIn('data-field="shares"', page)
+        self.assertNotIn('data-field="price"', page)
+        self.assertIn("<td>—</td>", page)
+        self.assertIn("icons/realestate.svg", page)
 
     def test_rows_carry_grip_and_position(self) -> None:
         page = self._page()
@@ -1462,6 +1553,80 @@ class TestStoreConstituentValue(unittest.TestCase):
             self.assertEqual(data["cash_portfolio"][1]["short_name"], "Oskar ETF")
             self.assertEqual(data["cash_portfolio"][1]["shares"], 80)
 
+    def test_real_estate_value_and_debt_recompute_equity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = db_path(Path(tmp))
+            write_positions(
+                assets,
+                {
+                    "real_estate_portfolio": [
+                        {
+                            "name": "Home",
+                            "value": 350000,
+                            "debt": 200000,
+                            "broker": "realestate",
+                        }
+                    ]
+                },
+            )
+            result = store_constituent_value(
+                assets, "real_estate_portfolio", 0, "value", "400000"
+            )
+            self.assertEqual(result["value"], 400000.0)
+            self.assertEqual(result["debt"], 200000.0)
+            self.assertEqual(result["equity"], 200000.0)
+            self.assertTrue(result["recomputed"])
+
+            result = store_constituent_value(
+                assets, "real_estate_portfolio", 0, "debt", "250000"
+            )
+            self.assertEqual(result["value"], 400000.0)
+            self.assertEqual(result["debt"], 250000.0)
+            self.assertEqual(result["equity"], 150000.0)
+
+            row = self._read(assets)["real_estate_portfolio"][0]
+            self.assertEqual(row["value"], 400000.0)
+            self.assertEqual(row["debt"], 250000.0)
+            self.assertEqual(row["equity"], 150000.0)
+            with sqlite3.connect(assets) as conn:
+                stored = conn.execute(
+                    "SELECT equity, value, debt FROM user_real_estate"
+                ).fetchone()
+                legacy = conn.execute(
+                    "SELECT COUNT(*) FROM user_positions "
+                    "WHERE bucket = 'real_estate_portfolio'"
+                ).fetchone()[0]
+            self.assertEqual(stored, (150000.0, 400000.0, 250000.0))
+            self.assertEqual(legacy, 0)
+
+    def test_real_estate_locks_shares_and_isin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = db_path(Path(tmp))
+            write_positions(
+                assets,
+                {
+                    "real_estate_portfolio": [
+                        {
+                            "name": "Home",
+                            "value": 350000,
+                            "debt": 200000,
+                            "broker": "realestate",
+                        }
+                    ]
+                },
+            )
+            for field in ("shares", "ISIN"):
+                with self.subTest(field=field):
+                    with self.assertRaises(ValueError):
+                        store_constituent_value(
+                            assets, "real_estate_portfolio", 0, field, "1"
+                        )
+            # The label stays editable like every other row.
+            result = store_constituent_value(
+                assets, "real_estate_portfolio", 0, "short_name", "Home"
+            )
+            self.assertEqual(result["short_name"], "Home")
+
     def test_rejects_bad_address_field_and_junk(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             assets = self._assets(Path(tmp))
@@ -1722,15 +1887,73 @@ class TestAddConstituent(unittest.TestCase):
                 "real_estate_portfolio",
                 name="Rental Flat",
                 value="350000",
+                debt="200000",
                 broker="scalable",  # posted choice is ignored
                 cache=None,
             )
             self.assertEqual(display["broker"], "realestate")
+            self.assertEqual(display["value"], 350000.0)
+            self.assertEqual(display["debt"], 200000.0)
+            self.assertEqual(display["equity"], 150000.0)
+            self.assertIsNone(display["isin"])
+            self.assertIsNone(display["shares"])
+            self.assertTrue(display["is_real_estate"])
+            self.assertTrue(display["editable_value"])
+            self.assertTrue(display["editable_debt"])
+            self.assertFalse(display["editable_shares"])
             stored = _positions(db_file, "default")["real_estate_portfolio"][0]
             self.assertEqual(stored["broker"], "realestate")
             self.assertEqual(stored["value"], 350000.0)
+            self.assertEqual(stored["debt"], 200000.0)
+            self.assertEqual(stored["equity"], 150000.0)
+            with sqlite3.connect(db_file) as conn:
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT equity, value, debt FROM user_real_estate"
+                    ).fetchone(),
+                    (150000.0, 350000.0, 200000.0),
+                )
             # The persisted row renders the stylized house icon.
             self.assertIn("icons/realestate.svg", _render_row(display))
+
+    def test_real_estate_add_ignores_isin_and_shares(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = self._database(Path(tmp))
+            display = add_constituent(
+                db_file,
+                "real_estate_portfolio",
+                name="Home",
+                isin="IE000BI8OT95",
+                shares="12",
+                value="350000",
+                broker="realestate",
+                cache={"IE000BI8OT95": {"price": 81.25}},
+            )
+            self.assertIsNone(display["isin"])
+            self.assertIsNone(display["shares"])
+            self.assertIsNone(display["price"])
+            self.assertEqual(display["debt"], 0.0)
+            self.assertEqual(display["equity"], 350000.0)
+            stored = _positions(db_file, "default")["real_estate_portfolio"][0]
+            self.assertIsNone(stored["ISIN"])
+            self.assertIsNone(stored["shares"])
+            self.assertEqual(stored["debt"], 0.0)
+            self.assertEqual(stored["equity"], 350000.0)
+
+    def test_real_estate_add_requires_a_home_value(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = self._database(Path(tmp))
+            for value in (None, "", "   "):
+                with self.subTest(value=value):
+                    with self.assertRaises(ValueError):
+                        add_constituent(
+                            db_file,
+                            "real_estate_portfolio",
+                            name="Home",
+                            value=value,
+                            debt="200000",
+                            broker="realestate",
+                        )
 
     def test_cryptowallet_is_a_valid_broker_for_crypto_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2621,7 +2844,14 @@ class TestConstituentsRoute(_RouteCase):
         self.assertEqual(status, 200)
         self.assertEqual(
             json.loads(body),
-            {"value": 0.0, "shares": None, "short_name": None, "recomputed": True},
+            {
+                "value": 0.0,
+                "shares": None,
+                "debt": None,
+                "equity": None,
+                "short_name": None,
+                "recomputed": True,
+            },
         )
 
     def test_post_short_name_persists_to_disk(self) -> None:

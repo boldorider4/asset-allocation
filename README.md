@@ -48,7 +48,7 @@ The code above the storage layer only talks to `storage.repositories.AssetReposi
 
 **Where the stores live.** Every store — positions, cache, ISIN registry, users and sessions — lives in that one database. `asalloc serve` and `asalloc update` accept `--db-file` to override the configured path; the ini key counts as the location just like a flag (the built-in default does *not*: it points into the repository, not into the deployment, so a missing ini key and no flag is a configuration error). Legacy JSON files are import inputs only; see the migration scripts under `scripts/`.
 
-**SQLite.** The database runs *inside* the process: no server, no idle load, nothing to supervise — which is what a 24/7 Raspberry Pi wants. WAL mode lets the web server read while the update writes, and every table of a database shares one connection (two connections would deadlock against each other's write transaction). The tables are `user_portfolios`, `user_positions`, `cache`, `isin_registry`, `users` and `sessions`. They use explicit columns: `user_positions` is one row per position keyed by `(username, bucket, position_idx)` with the `isin` preserved; prices stay in `cache`; `isin_registry` holds `(isin, issuer, bucket, product_ref, visits)`; `users` holds `(username, password)`; `sessions` holds `(session_id, username, incognito, expires_at)`.
+**SQLite.** The database runs *inside* the process: no server, no idle load, nothing to supervise — which is what a 24/7 Raspberry Pi wants. WAL mode lets the web server read while the update writes, and every table of a database shares one connection (two connections would deadlock against each other's write transaction). The tables are `user_portfolios`, `user_positions`, `user_real_estate`, `cache`, `isin_registry`, `users` and `sessions`. They use explicit columns: `user_positions` is one row per position keyed by `(username, bucket, position_idx)` with the `isin` preserved; `user_real_estate` is one row per Real Estate Equity entry keyed by `(username, position_idx)` with `equity`, `value` (the gross home value) and `debt`; prices stay in `cache`; `isin_registry` holds `(isin, issuer, bucket, product_ref, visits)`; `users` holds `(username, password)`; `sessions` holds `(session_id, username, incognito, expires_at)`.
 
 The shared connection is used by the server's request threads, so its use is **serialized with a lock**: Python's `sqlite3` keeps its prepared statements on the connection, and one thread resetting a statement another thread is stepping corrupts the row that thread reads (an empty row, or a `NULL` payload where a row was expected). The lock is what makes the one-connection-per-file design safe on a multi-threaded server.
 
@@ -59,6 +59,14 @@ python scripts/migrate_normalize_db.py --db-file ~/.local/asalloc/asalloc.db
 ```
 
 The script leaves the JSON files untouched, skips a broken row with a warning and is idempotent. The server, the update and `asalloc add-user` all read the same `[server] db_file`; no backend switch is needed.
+
+An existing database can also be upgraded in place. `migrate_normalize_db.py` creates the `user_real_estate` table and moves legacy real-estate rows automatically; the standalone migration does the same without reading any JSON:
+
+```bash
+python scripts/v3.2.0_add_real_estate_table.py --db-file ~/.local/asalloc/asalloc.db
+```
+
+Legacy rows carry no mortgage, so the migration stores `debt = 0` and `equity = value`; edit the debt in the Constituents view afterwards.
 
 | Key | Purpose |
 | --- | --- |
@@ -78,7 +86,8 @@ Each asset class is an array of position objects. Typical fields:
 | --- | --- |
 | `ISIN` | Identifier for price lookup (may be `null` if you only use `value`) |
 | `shares` | Units held (optional if `value` is set) |
-| `value` | Fixed position value in account currency (optional if priced from ISIN) |
+| `value` | Fixed position value in account currency (optional if priced from ISIN); the gross home value for `real_estate_portfolio` |
+| `debt` | Mortgage debt for `real_estate_portfolio`; the portfolio uses `equity = value - debt` |
 | `broker` | Broker label (used by implementations where relevant) |
 | `dmem` | Share of position treated as **developed** markets (0–1) |
 | `dmem_other` | When a country is “other”, fraction treated as developed (0–1) |

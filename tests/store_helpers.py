@@ -19,6 +19,7 @@ from storage.repositories import (
     CacheRepository,
     IsinRegistry,
     PositionRepository,
+    RealEstateRepository,
     UserPortfolioRepository,
     UsersRepository,
 )
@@ -26,6 +27,7 @@ from storage.wiring import (
     cache_backend,
     isin_backend,
     positions_backend,
+    real_estate_backend,
     user_portfolios_backend,
     users_backend,
 )
@@ -85,6 +87,7 @@ def _asset_repo(db_file: str | Path, user: str) -> AssetRepository:
         user,
         position_repo=PositionRepository(positions_backend(db_file)),
         portfolio_repo=UserPortfolioRepository(user_portfolios_backend(db_file)),
+        real_estate_repo=RealEstateRepository(real_estate_backend(db_file)),
     )
 
 

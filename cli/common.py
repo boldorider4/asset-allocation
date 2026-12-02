@@ -74,6 +74,13 @@ NAME = "name"
 SHORT_NAME = "short_name"
 SHARES = "shares"
 VALUE = "value"
+# Mortgage debt of a Real Estate Equity position. ``value`` holds the
+# gross home value there; equity (the position's ``value``) is
+# ``value - debt``.
+DEBT = "debt"
+# Derived Real Estate Equity figure (home value - debt); stored for the
+# UI and recomputed on every write.
+EQUITY = "equity"
 BROKER = "broker"
 ISIN = "ISIN"
 PRICE = "price"

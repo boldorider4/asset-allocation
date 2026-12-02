@@ -20,9 +20,11 @@ from cli.common import (
     BROKER,
     BROKER_ICONS,
     BROKER_SECTIONS,
+    DEBT,
     DEFAULT_USER_NAME,
     DMEM,
     DMEM_OTHER,
+    EQUITY,
     FIXED_MATURITY_BOND_PORTFOLIO,
     ISIN,
     NAME,
@@ -38,6 +40,7 @@ from storage.repositories import AssetRepository, IsinRegistry, UnknownUser
 from storage.wiring import (
     cache_backend,
     positions_backend,
+    real_estate_backend,
     user_portfolios_backend,
 )
 
@@ -164,14 +167,23 @@ def _has_isin(isin: Any) -> bool:
 
 def _assets_repo(db_file: str, user: str) -> AssetRepository:
     """Repository over the positions store, scoped to one user."""
-    from storage.repositories import AssetRepository, PositionRepository, UserPortfolioRepository
+    from storage.repositories import (
+        AssetRepository,
+        PositionRepository,
+        RealEstateRepository,
+        UserPortfolioRepository,
+    )
 
     position_repo = PositionRepository(positions_backend(db_file))
     portfolio_repo = UserPortfolioRepository(
         user_portfolios_backend(db_file)
     )
+    real_estate_repo = RealEstateRepository(real_estate_backend(db_file))
     return AssetRepository(
-        user, position_repo=position_repo, portfolio_repo=portfolio_repo
+        user,
+        position_repo=position_repo,
+        portfolio_repo=portfolio_repo,
+        real_estate_repo=real_estate_repo,
     )
 
 
@@ -306,32 +318,47 @@ def load_constituents(
         for position, row in enumerate(rows):
             if not isinstance(row, dict):
                 continue
-            isin = row.get(ISIN)
+            is_real_estate = key == REAL_ESTATE_PORTFOLIO
+            # Real Estate Equity rows never carry a vendor identity, even
+            # when an old row in ``user_positions`` still has one.
+            isin = None if is_real_estate else row.get(ISIN)
             price = None
             if isinstance(isin, str) and isin:
                 entry = cache.get(isin)
                 if isinstance(entry, dict):
                     price = entry.get("price")
-            broker = row.get(BROKER) or ""
+            broker = REALESTATE if is_real_estate else row.get(BROKER) or ""
             # Without an ISIN there is no quote: shares and price render as
             # locked "-" boxes and only the value stays editable.
             no_quote = not _has_isin(isin)
             fields = updatable_fields(key, row)
+            debt = row.get(DEBT) if is_real_estate else None
+            equity = row.get(EQUITY) if is_real_estate else None
+            if (
+                is_real_estate
+                and equity is None
+                and _is_number(row.get(VALUE))
+            ):
+                equity = _real_estate_equity(row.get(VALUE), debt)
             display.append(
                 {
                     NAME: row.get(NAME),
                     SHORT_NAME: row.get(SHORT_NAME),
                     # Lowercase "isin" is display-only; the asset key is ISIN.
-                    "isin": row.get(ISIN),
+                    "isin": isin,
                     VALUE: row.get(VALUE),
-                    SHARES: row.get(SHARES),
+                    SHARES: None if is_real_estate else row.get(SHARES),
                     PRICE: price,
+                    DEBT: debt,
+                    EQUITY: equity,
                     BROKER: broker,
                     "bucket": key,
                     "index": position,
                     "editable_shares": SHARES in fields,
                     "editable_value": VALUE in fields,
+                    "editable_debt": DEBT in fields,
                     "no_quote": no_quote,
+                    "is_real_estate": key == REAL_ESTATE_PORTFOLIO,
                 }
             )
         sections.append((key, labels.get(key, _prettify_bucket(key)), display))
@@ -342,9 +369,12 @@ def updatable_fields(bucket_key: str, row: dict[str, Any]) -> set[str]:
     """Editable fields for a row, mirroring the render rules.
 
     ``short_name`` and ``value`` are always editable; ``shares`` too when
-    the row has an ISIN. ``ISIN`` and ``Price`` are never editable. The
-    broker plays no role.
+    the row has an ISIN. Real Estate Equity rows edit home value and
+    ``debt`` instead of shares. ``ISIN`` and ``Price`` are never
+    editable. The broker plays no role.
     """
+    if bucket_key == REAL_ESTATE_PORTFOLIO:
+        return {SHORT_NAME, VALUE, DEBT}
     fields: set[str] = {SHORT_NAME, VALUE}
     if _has_isin(row.get(ISIN)):
         fields.add(SHARES)
@@ -353,6 +383,14 @@ def updatable_fields(bucket_key: str, row: dict[str, Any]) -> set[str]:
 
 def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _real_estate_equity(value: Any, debt: Any) -> float | None:
+    """Home value minus debt; None when the home value is missing."""
+    if not _is_number(value):
+        return None
+    owed = float(debt) if _is_number(debt) else 0.0
+    return float(value) - owed
 
 
 def _cached_price_for(cache: dict[str, Any] | None, isin: Any) -> float | None:
@@ -470,15 +508,17 @@ def store_constituent_value(
     Without a usable cached price the sibling is left untouched.
     ``short_name`` edits store text as-is with no recompute.
 
-    Returns ``{"value": ..., "shares": ..., "short_name": ...,
-    "recomputed": bool}``; ``recomputed`` is False only when a needed
-    sibling recompute was impossible for lack of price.
+    Returns ``{"value": ..., "shares": ..., "debt": ..., "equity": ...,
+    "short_name": ..., "recomputed": bool}``; ``recomputed`` is False
+    only when a needed sibling recompute was impossible for lack of price.
 
     Raises ``ValueError`` for invalid addresses, locked fields, or junk
     values; ``OSError``/``json`` errors propagate for missing/corrupt files.
     """
-    if field not in ("shares", "value", "short_name"):
-        raise ValueError(f"field must be shares, value or short_name, got {field!r}")
+    if field not in ("shares", "value", "short_name", "debt"):
+        raise ValueError(
+            f"field must be shares, value, short_name or debt, got {field!r}"
+        )
     repo = _assets_repo(db_file, user)
     repo.open()
     assets = repo.snapshot()
@@ -493,8 +533,15 @@ def store_constituent_value(
         raise ValueError(f"row {index} in {bucket!r} is not an object")
     if field not in updatable_fields(bucket, row):
         raise ValueError(f"field {field!r} is not editable for this row")
+    is_real_estate = bucket == REAL_ESTATE_PORTFOLIO
     if field == "short_name":
         row[field] = _parse_stored_text(raw_value)
+        recomputed = True
+    elif is_real_estate:
+        row[field] = _parse_stored_value(raw_value)
+        if field == VALUE and row.get(DEBT) is None:
+            row[DEBT] = 0.0
+        row[EQUITY] = _real_estate_equity(row.get(VALUE), row.get(DEBT))
         recomputed = True
     else:
         value = _parse_stored_value(raw_value)
@@ -513,6 +560,8 @@ def store_constituent_value(
     return {
         "value": row.get("value"),
         "shares": row.get("shares"),
+        "debt": row.get("debt"),
+        "equity": row.get("equity"),
         "short_name": row.get("short_name"),
         "recomputed": recomputed,
     }
@@ -650,6 +699,7 @@ def add_constituent(
     isin: Any = None,
     value: Any = None,
     shares: Any = None,
+    debt: Any = None,
     broker: Any = None,
     cache: dict[str, Any] | None = None,
     registry: IsinRegistry | None = None,
@@ -676,9 +726,13 @@ def add_constituent(
     rendering.
     """
     # Real Estate Equity entries carry no vendor link: the realestate
-    # broker is forced regardless of what was posted.
-    if bucket == REAL_ESTATE_PORTFOLIO:
+    # broker is forced regardless of what was posted, and ISIN/shares
+    # have no meaning for them.
+    is_real_estate = bucket == REAL_ESTATE_PORTFOLIO
+    if is_real_estate:
         broker = REALESTATE
+        isin = None
+        shares = None
     if not isinstance(name, str) or not name.strip():
         raise ValueError("name must be a non-blank string")
     if broker not in BROKER_ICONS:
@@ -696,6 +750,14 @@ def add_constituent(
             bucket = held
     parsed_value = None if value is None else _parse_stored_value(value)
     parsed_shares = None if shares is None else _parse_stored_value(shares)
+    parsed_debt = None if debt is None else _parse_stored_value(debt)
+    if is_real_estate:
+        if parsed_value is None or (
+            isinstance(value, str) and not value.strip()
+        ):
+            raise ValueError("real estate equity requires a home value")
+        if parsed_debt is None:
+            parsed_debt = 0.0
     clean_short = _parse_stored_text("" if short_name is None else short_name)
     repo = _assets_repo(db_file, user)
     repo.open()
@@ -708,7 +770,7 @@ def add_constituent(
         assets[bucket] = rows
     if not isinstance(rows, list):
         raise ValueError(f"unknown bucket: {bucket!r}")
-    price = _cached_price_for(cache, clean_isin)
+    price = None if is_real_estate else _cached_price_for(cache, clean_isin)
     stored = {
         NAME: name.strip(),
         SHORT_NAME: clean_short,
@@ -720,7 +782,11 @@ def add_constituent(
         DMEM_OTHER: 0.5,
         USAVN: None,
     }
-    _fill_missing_figure(stored, price)
+    if is_real_estate:
+        stored[DEBT] = parsed_debt
+        stored[EQUITY] = _real_estate_equity(parsed_value, parsed_debt)
+    else:
+        _fill_missing_figure(stored, price)
     rows.append(stored)
     index = len(rows) - 1
     if registry is not None and clean_isin is not None:
@@ -737,13 +803,17 @@ def add_constituent(
         "isin": stored[ISIN],
         VALUE: stored[VALUE],
         SHARES: stored[SHARES],
+        DEBT: stored.get(DEBT),
+        EQUITY: stored.get(EQUITY),
         PRICE: price,
         BROKER: stored[BROKER],
         "bucket": bucket,
         "index": index,
         "editable_shares": SHARES in fields,
         "editable_value": VALUE in fields,
+        "editable_debt": DEBT in fields,
         "no_quote": not _has_isin(clean_isin),
+        "is_real_estate": is_real_estate,
         "needs_full_update": bool(
             clean_isin
             and not _has_geosector_cache(cache, clean_isin)
@@ -753,6 +823,55 @@ def add_constituent(
 
 def _render_row(row: dict[str, Any]) -> str:
     """Render one display row (shared by the page and the add endpoint)."""
+    name_text = _text(row["name"])
+    trash_cell = _trash_button(
+        name=name_text,
+        bucket=row["bucket"],
+        index=row["index"],
+    )
+    label_cell = _editable_text_box(
+        row["short_name"],
+        name="short_name",
+        bucket=row["bucket"],
+        index=row["index"],
+    )
+    isin_text = _text(row["isin"])
+
+    if row.get("is_real_estate"):
+        equity_cell = _locked_box(row.get("equity"), name="equity")
+        home_value_cell = _editable_box(
+            row["value"],
+            name="value",
+            bucket=row["bucket"],
+            index=row["index"],
+        )
+        debt_cell = _editable_box(
+            row.get("debt"),
+            name="debt",
+            bucket=row["bucket"],
+            index=row["index"],
+        )
+        return (
+            f'<tr data-bucket="{html.escape(row["bucket"], quote=True)}" '
+            f'data-index="{row["index"]}">'
+            '<td class="grip-cell">'
+            '<span class="grip" title="Drag to reorder" aria-hidden="true">≡</span>'
+            "</td>"
+            f'<td class="name" title="{html.escape(name_text, quote=True)}">'
+            f"{html.escape(name_text, quote=False)}</td>"
+            f"<td>{label_cell}</td>"
+            f"<td>{html.escape(isin_text, quote=False)}</td>"
+            f"<td>{equity_cell} "
+            '<span class="unit">Euro</span></td>'
+            f"<td>{home_value_cell} "
+            '<span class="unit">Euro</span></td>'
+            f"<td>{debt_cell} "
+            '<span class="unit">Euro</span></td>'
+            f"<td>{_broker_mark(row['broker'])}</td>"
+            f'<td class="trash-cell">{trash_cell}</td>'
+            "</tr>"
+        )
+
     if row["no_quote"]:
         shares_cell = _locked_box(_NO_QUOTE, name="shares")
         price_cell = _locked_box(_NO_QUOTE, name="price")
@@ -768,19 +887,6 @@ def _render_row(row: dict[str, Any]) -> str:
             else _locked_box(row["shares"], name="shares")
         )
         price_cell = _locked_box(row["price"], name="price")
-    name_text = _text(row["name"])
-    trash_cell = _trash_button(
-        name=name_text,
-        bucket=row["bucket"],
-        index=row["index"],
-    )
-    label_cell = _editable_text_box(
-        row["short_name"],
-        name="short_name",
-        bucket=row["bucket"],
-        index=row["index"],
-    )
-    isin_text = _text(row["isin"])
     if row["editable_value"]:
         value_cell = _editable_box(
             row["value"],
@@ -843,12 +949,17 @@ def render_constituents_page(
         if index:
             parts.append('<hr class="section-rule" />')
         parts.append(f"<section><h2>{html.escape(label, quote=False)}</h2>")
+        figure_headers = (
+            "<th>Equity</th><th>Value</th><th>Debt</th>"
+            if bucket == REAL_ESTATE_PORTFOLIO
+            else "<th>Value</th><th>Shares</th><th>Price</th>"
+        )
         parts.append(
             '<div class="table-scroll">'
             "<table><thead><tr>"
             '<th class="grip-head" aria-hidden="true"></th>'
             "<th>Name</th><th>Group</th><th>ISIN</th>"
-            "<th>Value</th><th>Shares</th><th>Price</th><th>Broker</th>"
+            f"{figure_headers}<th>Broker</th>"
             '<th class="trash-head" aria-hidden="true"></th>'
             "</tr></thead><tbody>"
         )

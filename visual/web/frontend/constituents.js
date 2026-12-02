@@ -23,8 +23,8 @@
  * shares are set; a blank name is resolved server-side from the ISIN.
  * Discard via the draft trash button or Escape.
  *
- * The incognito button blurs Value/Shares figures via a body.incognito
- * CSS class (price, names, and ISINs stay sharp). Instant toggle with
+ * The incognito button blurs Value/Shares/Debt/Equity figures via a
+ * body.incognito CSS class (price, names, and ISINs stay sharp). Instant toggle with
  * no reload: history.replaceState carries ?incognito=true, shared with
  * the dashboard round trip; blurred inputs stay editable.
  */
@@ -64,18 +64,21 @@
   function refreshPair(input, data) {
     const updated = [];
     const row = input.closest("tr");
-    const fields = { shares: null, value: null };
-    if (row) {
-      fields.shares = row.querySelector('input[data-field="shares"]');
-      fields.value = row.querySelector('input[data-field="value"]');
-    }
-    for (const name of ["shares", "value"]) {
-      const box = fields[name];
-      if (box && data[name] !== undefined) {
+    for (const name of ["shares", "value", "debt", "equity"]) {
+      if (!row || data[name] === undefined) {
+        continue;
+      }
+      const box = row.querySelector('[data-field="' + name + '"]');
+      if (!box) {
+        continue;
+      }
+      if (box instanceof HTMLInputElement) {
         box.value = formatFigure(data[name]);
         box.dataset.original = box.value;
-        updated.push(box);
+      } else {
+        box.textContent = formatFigure(data[name]);
       }
+      updated.push(box);
     }
     return updated;
   }
@@ -355,16 +358,37 @@
     }
     const hasIsin = draftText(row, "draft-isin").trim() !== "";
     const hasName = draftText(row, "draft-name").trim() !== "";
-    const ready =
-      (row.dataset.broker || "") !== "" &&
-      (hasName || hasIsin) &&
-      (draftText(row, "draft-value").trim() !== "" ||
-        (hasIsin && draftText(row, "draft-shares").trim() !== ""));
+    const isRealEstate = row.dataset.bucket === "real_estate_portfolio";
+    const ready = isRealEstate
+      ? (row.dataset.broker || "") !== "" &&
+        hasName &&
+        draftText(row, "draft-value").trim() !== "" &&
+        draftText(row, "draft-debt").trim() !== ""
+      : (row.dataset.broker || "") !== "" &&
+        (hasName || hasIsin) &&
+        (draftText(row, "draft-value").trim() !== "" ||
+          (hasIsin && draftText(row, "draft-shares").trim() !== ""));
     if (ready) {
       ok.removeAttribute("disabled");
     } else {
       ok.setAttribute("disabled", "");
     }
+  }
+
+  function refreshDraftEquity(row) {
+    const cell = row.querySelector(".draft-equity-cell");
+    const box = cell && cell.querySelector(".cell-box.locked");
+    if (!box) {
+      return;
+    }
+    const rawValue = draftText(row, "draft-value").trim();
+    const rawDebt = draftText(row, "draft-debt").trim();
+    const value = rawValue === "" ? NaN : Number(rawValue);
+    const debt = rawDebt === "" ? 0 : Number(rawDebt);
+    box.textContent =
+      Number.isFinite(value) && Number.isFinite(debt)
+        ? formatFigure(value - debt)
+        : "-";
   }
 
   async function openDraft(addButton) {
@@ -410,17 +434,30 @@
     } else {
       row.appendChild(draftCell(draftInput("draft-isin", 12)));
     }
-    const valueCell = draftCell(draftInput("draft-value", 16));
-    valueCell.appendChild(unitSpan());
-    row.appendChild(valueCell);
+    const isRealEstate = bucket === "real_estate_portfolio";
+    if (isRealEstate) {
+      const equityCell = draftCell(draftDash());
+      equityCell.className = "draft-equity-cell";
+      row.appendChild(equityCell);
+      const valueCell = draftCell(draftInput("draft-value", 16));
+      valueCell.appendChild(unitSpan());
+      row.appendChild(valueCell);
+      const debtCell = draftCell(draftInput("draft-debt", 16));
+      debtCell.appendChild(unitSpan());
+      row.appendChild(debtCell);
+    } else {
+      const valueCell = draftCell(draftInput("draft-value", 16));
+      valueCell.appendChild(unitSpan());
+      row.appendChild(valueCell);
 
-    const sharesCell = draftCell(draftDash());
-    sharesCell.className = "draft-shares-cell";
-    row.appendChild(sharesCell);
-    const priceCell = draftCell(draftDash());
-    priceCell.className = "draft-price-cell";
-    priceCell.appendChild(unitSpan());
-    row.appendChild(priceCell);
+      const sharesCell = draftCell(draftDash());
+      sharesCell.className = "draft-shares-cell";
+      row.appendChild(sharesCell);
+      const priceCell = draftCell(draftDash());
+      priceCell.className = "draft-price-cell";
+      priceCell.appendChild(unitSpan());
+      row.appendChild(priceCell);
+    }
 
     var forced = FORCED_BROKERS[bucket];
     if (forced) {
@@ -465,6 +502,7 @@
 
     tbody.appendChild(row);
     refreshOkState(row);
+    refreshDraftEquity(row);
     focusDraft(row);
   }
 
@@ -598,8 +636,9 @@
     }
     const name = draftText(row, "draft-name");
     const isin = draftText(row, "draft-isin").trim();
-    if (!name.trim() && !isin) {
-      setStatus("Enter a name or an ISIN");
+    const isRealEstate = bucket === "real_estate_portfolio";
+    if (!name.trim() && (!isin || isRealEstate)) {
+      setStatus(isRealEstate ? "Enter a name" : "Enter a name or an ISIN");
       const input = row.querySelector(".draft-name");
       if (input) {
         input.focus();
@@ -611,9 +650,22 @@
       setStatus("Value must be a number");
       return;
     }
+    if (isRealEstate && value.value === null) {
+      setStatus("Enter a home value");
+      return;
+    }
     const shares = parseDraftFigure(draftText(row, "draft-shares"));
     if (!shares.ok) {
       setStatus("Shares must be a number");
+      return;
+    }
+    const debt = parseDraftFigure(draftText(row, "draft-debt"));
+    if (!debt.ok) {
+      setStatus("Debt must be a number");
+      return;
+    }
+    if (isRealEstate && debt.value === null) {
+      setStatus("Enter the debt");
       return;
     }
     okButton.dataset.busy = "1";
@@ -629,6 +681,7 @@
           isin: isin || null,
           value: value.value,
           shares: shares.value,
+          debt: debt.value,
           broker: broker,
         }),
       });
@@ -703,6 +756,7 @@
       const row = target.closest("tr.draft");
       if (row) {
         refreshOkState(row);
+        refreshDraftEquity(row);
       }
     }
   });

@@ -19,6 +19,7 @@ from storage.records import (
     CacheEntry,
     IsinRecord,
     PositionRecord,
+    RealEstateRecord,
     SessionRecord,
     UserPortfolioRecord,
     UserRecord,
@@ -133,6 +134,53 @@ class TestNormalizedApplicationTables(unittest.TestCase):
         )
         store.remove("alice")
         self.assertNotIn("alice", store)
+
+    def test_real_estate_uses_explicit_columns(self) -> None:
+        store = _store(self.path, "user_real_estate", RealEstateRecord)
+        store.open()
+        store.put(
+            RealEstateRecord(
+                username="alice",
+                position_idx=0,
+                name="Home",
+                short_name="H",
+                equity=150000.0,
+                value=350000.0,
+                debt=200000.0,
+            )
+        )
+        key = RealEstateRecord.encode_key("alice", 0)
+        self.assertEqual(
+            store.snapshot(),
+            {
+                key: {
+                    "username": "alice",
+                    "position_idx": 0,
+                    "name": "Home",
+                    "short_name": "H",
+                    "equity": 150000.0,
+                    "value": 350000.0,
+                    "debt": 200000.0,
+                }
+            },
+        )
+        self.assertEqual(
+            _columns(self.path, "user_real_estate"),
+            {
+                "username",
+                "position_idx",
+                "name",
+                "short_name",
+                "equity",
+                "value",
+                "debt",
+            },
+        )
+        record = store.get(key)
+        assert record is not None
+        self.assertEqual(record.equity, 150000.0)
+        store.remove(key)
+        self.assertNotIn(key, store)
 
     def test_users_use_explicit_columns(self) -> None:
         store = _store(self.path, "users", UserRecord)

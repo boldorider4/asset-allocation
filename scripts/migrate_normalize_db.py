@@ -7,6 +7,8 @@ Tables written:
 * ``user_portfolios`` — one row per user: ``(username, portfolio_name)``
 * ``user_positions``  — one row per position, keyed by
   ``(username, bucket, position_idx)``, with the ISIN preserved
+* ``user_real_estate`` — one row per Real Estate Equity entry, keyed by
+  ``(username, position_idx)``, with ``equity``/``value``/``debt``
 * ``users``           — one row per account: ``(username, password)``
 * ``cache``           — one row per ISIN: ``(isin, price, countries, sectors)``
 * ``sessions``        — one row per session:
@@ -47,17 +49,46 @@ from storage.records import (  # noqa: E402
     CacheEntry,
     IsinRecord,
     PositionRecord,
+    RealEstateRecord,
     SessionRecord,
     UserPortfolioRecord,
     UserRecord,
 )
-from storage.repositories import PositionRepository  # noqa: E402
+from storage.repositories import (  # noqa: E402
+    PositionRepository,
+    RealEstateRepository,
+)
 from storage.sqlite_storage import SqliteStorage  # noqa: E402
 
 POSITION_COLUMNS = (
     "username, bucket, position_idx, name, short_name, isin, "
     "value, shares, broker, dmem, usavn, dmem_other"
 )
+_REAL_ESTATE_BUCKET = "real_estate_portfolio"
+_REAL_ESTATE_COLUMNS = (
+    "username, position_idx, name, short_name, equity, value, debt"
+)
+
+
+def _insert_legacy_real_estate(
+    conn: sqlite3.Connection, row: dict[str, Any], index: Any
+) -> None:
+    """Copy one old real-estate position, assuming no mortgage."""
+    value = row.get("value")
+    equity = value if isinstance(value, (int, float)) else None
+    conn.execute(
+        "INSERT OR IGNORE INTO user_real_estate "
+        f"({_REAL_ESTATE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            row.get("username", ""),
+            index,
+            row.get("name", ""),
+            row.get("short_name", row.get("group")),
+            equity,
+            value,
+            0.0,
+        ),
+    )
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -137,12 +168,16 @@ def _migrate_legacy_tables(db_file: Path) -> None:
             for values in cursor.fetchall():
                 row = dict(zip(names, values))
                 index = row.get("position_idx", row.get("position_index", 0))
+                bucket = row.get("bucket", "")
+                if bucket == _REAL_ESTATE_BUCKET:
+                    _insert_legacy_real_estate(conn, row, index)
+                    continue
                 conn.execute(
                     "INSERT OR IGNORE INTO user_positions "
                     f"({POSITION_COLUMNS}) VALUES ({', '.join('?' * 12)})",
                     (
                         row.get("username", ""),
-                        row.get("bucket", ""),
+                        bucket,
                         index,
                         row.get("name", ""),
                         row.get("short_name", row.get("group")),
@@ -162,10 +197,32 @@ def _migrate_legacy_tables(db_file: Path) -> None:
         conn.commit()
 
 
+def _migrate_real_estate_rows(db_file: Path) -> None:
+    """Move real-estate rows already in ``user_positions`` to the new table."""
+    tables = _table_names(db_file)
+    if "user_positions" not in tables or "user_real_estate" not in tables:
+        return
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO user_real_estate "
+            f"({_REAL_ESTATE_COLUMNS}) "
+            "SELECT username, position_idx, name, short_name, "
+            "value, value, 0.0 "
+            "FROM user_positions WHERE bucket = ?",
+            (_REAL_ESTATE_BUCKET,),
+        )
+        conn.execute(
+            "DELETE FROM user_positions WHERE bucket = ?",
+            (_REAL_ESTATE_BUCKET,),
+        )
+        conn.commit()
+
+
 def _tables_to_create() -> list[tuple[str, type]]:
     return [
         ("user_portfolios", UserPortfolioRecord),
         ("user_positions", PositionRecord),
+        ("user_real_estate", RealEstateRecord),
         ("cache", CacheEntry),
         ("isin_registry", IsinRecord),
         ("users", UserRecord),
@@ -180,10 +237,11 @@ def _create_tables(db_file: Path) -> None:
         backend.close()
 
 
-def _count_assets(raw: dict[str, Any]) -> tuple[int, int]:
-    """``(users, positions)`` in an assets.json document."""
+def _count_assets(raw: dict[str, Any]) -> tuple[int, int, int]:
+    """``(users, positions, real_estate_positions)`` in assets.json."""
     users = 0
     positions = 0
+    real_estate = 0
     for user_data in raw.values():
         if not isinstance(user_data, dict):
             continue
@@ -191,10 +249,13 @@ def _count_assets(raw: dict[str, Any]) -> tuple[int, int]:
         buckets = user_data.get("positions")
         if not isinstance(buckets, dict):
             continue
-        for rows in buckets.values():
+        for bucket, rows in buckets.items():
             if isinstance(rows, list):
-                positions += len(rows)
-    return users, positions
+                if bucket == _REAL_ESTATE_BUCKET:
+                    real_estate += len(rows)
+                else:
+                    positions += len(rows)
+    return users, positions, real_estate
 
 
 def migrate(
@@ -206,12 +267,13 @@ def migrate(
     isin = _read_json(source_dir / "isin.json")
     users = _read_json(source_dir / "users.json")
     sessions = _read_json(source_dir / ".sessions.json")
-    asset_users, asset_positions = _count_assets(assets)
+    asset_users, asset_positions, asset_real_estate = _count_assets(assets)
 
     if dry_run:
         return [
             ("user_portfolios", asset_users),
             ("user_positions", asset_positions),
+            ("user_real_estate", asset_real_estate),
             ("cache", len(jcache)),
             ("isin_registry", len(isin)),
             ("users", len(users)),
@@ -222,6 +284,7 @@ def migrate(
     _create_tables(db_file)
     _ensure_user_positions_has_isin(db_file)
     _migrate_legacy_tables(db_file)
+    _migrate_real_estate_rows(db_file)
 
     imported: list[tuple[str, int]] = []
 
@@ -257,9 +320,14 @@ def migrate(
         db_file, "user_positions", PositionRecord
     )
     position_repo = PositionRepository(positions_backend)
+    real_estate_backend = SqliteStorage(
+        db_file, "user_real_estate", RealEstateRecord
+    )
+    real_estate_repo = RealEstateRepository(real_estate_backend)
 
     portfolio_count = 0
     position_count = 0
+    real_estate_count = 0
     for user, user_data in assets.items():
         if not isinstance(user_data, dict):
             print(f"warning: skipping bad user {user!r} in assets.json")
@@ -277,16 +345,23 @@ def migrate(
             if not isinstance(rows, list):
                 print(f"warning: skipping bad bucket {bucket!r} for {user!r}")
                 continue
+            if bucket == _REAL_ESTATE_BUCKET:
+                real_estate_repo.replace_for_user(str(user), rows)
+                real_estate_count += len(rows)
+                continue
             position_repo.batch_upsert_positions(str(user), str(bucket), rows)
             position_count += len(rows)
 
     portfolios.persist()
     position_repo.persist()
+    real_estate_repo.persist()
     portfolios.close()
     position_repo.close()
+    real_estate_repo.close()
 
     imported.append(("user_portfolios", portfolio_count))
     imported.append(("user_positions", position_count))
+    imported.append(("user_real_estate", real_estate_count))
     return imported
 
 
