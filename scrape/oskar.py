@@ -226,6 +226,41 @@ def _try_dismiss_sourcepoint_cookie_banner(page: Any, *, timeout_ms: int = 20_00
                 continue
 
 
+def _try_dismiss_oskar_tour(page: Any, *, timeout_ms: int = 3_000) -> bool:
+    """
+    Best-effort dismissal of the one-time cockpit feature tour.
+
+    The «Dein Cockpit hat ein neues Menü» tour («Überspringen») only shows on
+    a first visit for the current IP/browser, so its presence is optional and
+    normal. Poll briefly across all frames, click the skip control when
+    visible, and never raise: the caller proceeds to the cookie banner either
+    way. Returns ``True`` when the tour was dismissed.
+    """
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    skip_pat = re.compile(r"^\s*Überspringen\s*$", re.I)
+    while time.monotonic() < deadline:
+        for fr in page.frames:
+            try:
+                loc = fr.get_by_role("button", name=skip_pat)
+                if loc.count() == 0:
+                    loc = fr.get_by_text("Überspringen", exact=True)
+                if loc.count() == 0:
+                    continue
+                el = loc.first
+                if el.is_visible():
+                    el.click(timeout=5_000)
+                    page.wait_for_timeout(800)
+                    logger.info(
+                        "OSKAR: dismissed new-feature tour (Überspringen)"
+                    )
+                    return True
+            except Exception:
+                continue
+        page.wait_for_timeout(300)
+    logger.debug("OSKAR: no new-feature tour banner found")
+    return False
+
+
 def _on_cockpit_dashboard(page: Any) -> bool:
     """
     True once the browser sits on ``mein.oskar.de/cockpit/dashboard``. Auth0 only
@@ -999,6 +1034,8 @@ def fetch_oskar_etfs(
             if not _on_cockpit_dashboard(page):
                 logger.info("fetch_oskar_etfs: login required (url=%s)", page.url)
                 _perform_cli_login(page, timeout_ms=max(timeout_ms, 300_000))
+
+            _try_dismiss_oskar_tour(page)
 
             _try_dismiss_sourcepoint_cookie_banner(page, timeout_ms=20_000)
 

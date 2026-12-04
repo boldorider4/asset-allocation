@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 from scrape.oskar import (
     _click_allocation_tab,
     _on_cockpit_dashboard,
+    _try_dismiss_oskar_tour,
 )
 
 
@@ -77,3 +78,44 @@ class TestClickAllocationTab(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "could not activate Gewichtung tab"):
             _click_allocation_tab(page, timeout_ms=400)
+
+
+class TestDismissOskarTour(unittest.TestCase):
+    def _page_with(self, locator: MagicMock) -> MagicMock:
+        page = MagicMock()
+        frame = MagicMock()
+        frame.url = "https://mein.oskar.de/cockpit/dashboard"
+        page.frames = [frame]
+        frame.get_by_role.return_value = locator
+        frame.get_by_text.return_value = locator
+        return page
+
+    def test_clicks_visible_ueberspringen(self) -> None:
+        locator = MagicMock()
+        locator.count.return_value = 1
+        locator.first.is_visible.return_value = True
+        page = self._page_with(locator)
+
+        self.assertTrue(_try_dismiss_oskar_tour(page, timeout_ms=100))
+
+        locator.first.click.assert_called_once()
+        page.wait_for_timeout.assert_called_once_with(800)
+
+    def test_absent_tour_is_a_noop(self) -> None:
+        locator = MagicMock()
+        locator.count.return_value = 0
+        page = self._page_with(locator)
+
+        self.assertFalse(_try_dismiss_oskar_tour(page, timeout_ms=50))
+
+        locator.first.click.assert_not_called()
+
+    def test_invisible_tour_is_not_clicked(self) -> None:
+        locator = MagicMock()
+        locator.count.return_value = 1
+        locator.first.is_visible.return_value = False
+        page = self._page_with(locator)
+
+        self.assertFalse(_try_dismiss_oskar_tour(page, timeout_ms=50))
+
+        locator.first.click.assert_not_called()
